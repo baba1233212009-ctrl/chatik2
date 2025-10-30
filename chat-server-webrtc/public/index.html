@@ -1,0 +1,365 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Local Chat — WebRTC calls</title>
+  <style>
+    body{font-family:Arial;margin:10px}
+    .hidden{display:none}
+    #contacts{max-height:25vh;overflow:auto;border:1px solid #ddd;padding:8px;margin-bottom:8px}
+    #messages{max-height:40vh;overflow:auto;border:1px solid #ddd;padding:8px;margin-bottom:8px}
+    .contact{padding:6px;border-bottom:1px solid #eee;cursor:pointer}
+    img.photo{max-width:70%;display:block;margin-top:6px;border-radius:6px}
+    .me{text-align:right;color:#222}
+    .row{display:flex;gap:6px}
+    input,button{padding:8px;font-size:16px}
+    #call-controls{margin-top:8px}
+    #remote-audio{display:none}
+  </style>
+</head>
+<body>
+  <div id="auth-area">
+    <h3>Local Chat — регистрация / вход</h3>
+    <div>
+      <input id="reg-username" placeholder="Имя пользователя" /><br/><br/>
+      <input id="reg-password" placeholder="Пароль" type="password" /><br/><br/>
+      <button id="btn-register">Зарегистрироваться</button>
+    </div>
+    <hr/>
+    <div>
+      <input id="login-username" placeholder="Имя пользователя" /><br/><br/>
+      <input id="login-password" placeholder="Пароль" type="password" /><br/><br/>
+      <button id="btn-login">Войти</button>
+    </div>
+  </div>
+
+  <div id="app-area" class="hidden">
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <div><strong id="me-username"></strong><br/><small id="me-id"></small></div>
+      <div><button id="btn-logout">Выйти</button></div>
+    </div>
+
+    <div style="margin-top:8px">
+      <input id="add-contact-username" placeholder="Добавить контакт: имя пользователя" />
+      <button id="btn-add-contact">Добавить</button>
+    </div>
+
+    <div id="contacts"></div>
+
+    <div id="chat-area" class="hidden">
+      <h4 id="chat-with"></h4>
+      <div id="messages"></div>
+
+      <div class="row">
+        <input id="msg-text" placeholder="Сообщение..." style="flex:1" />
+        <input id="file-input" type="file" accept="image/*" />
+        <button id="btn-send">Отправить</button>
+      </div>
+
+      <div id="call-controls">
+        <button id="btn-call" disabled>Позвонить</button>
+        <button id="btn-hangup" class="hidden">Завершить</button>
+        <div id="incoming-call" class="hidden">
+          <span id="caller-name"></span>
+          <button id="btn-accept">Принять</button>
+          <button id="btn-decline">Отклонить</button>
+        </div>
+      </div>
+
+      <audio id="remote-audio" autoplay></audio>
+    </div>
+  </div>
+
+<script>
+const apiBase = '';
+let token = localStorage.getItem('token') || null;
+let me = null;
+let ws = null;
+let currentContact = null;
+
+let localStream = null;
+let pc = null; // RTCPeerConnection
+
+const authArea = document.getElementById('auth-area');
+const appArea = document.getElementById('app-area');
+const contactsEl = document.getElementById('contacts');
+const messagesEl = document.getElementById('messages');
+const chatArea = document.getElementById('chat-area');
+
+document.getElementById('btn-register').onclick = async () => {
+  const username = document.getElementById('reg-username').value.trim();
+  const password = document.getElementById('reg-password').value;
+  if (!username||!password) return alert('Заполни поля');
+  const res = await fetch(apiBase + '/api/register', { method:'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({username,password}) });
+  const j = await res.json();
+  if (res.ok) { token = j.token; me = j.user; localStorage.setItem('token', token); showApp(); } else alert(JSON.stringify(j));
+};
+
+document.getElementById('btn-login').onclick = async () => {
+  const username = document.getElementById('login-username').value.trim();
+  const password = document.getElementById('login-password').value;
+  if (!username||!password) return alert('Заполни поля');
+  const res = await fetch(apiBase + '/api/login', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({username,password}) });
+  const j = await res.json();
+  if (res.ok) { token = j.token; me = j.user; localStorage.setItem('token', token); showApp(); } else alert(JSON.stringify(j));
+};
+
+document.getElementById('btn-logout').onclick = () => {
+  token=null; me=null; localStorage.removeItem('token'); if (ws) ws.close();
+  authArea.classList.remove('hidden'); appArea.classList.add('hidden');
+};
+
+async function showApp(){
+  authArea.classList.add('hidden'); appArea.classList.remove('hidden');
+  document.getElementById('me-username').innerText = me.username;
+  document.getElementById('me-id').innerText = 'ID ' + me.id;
+  await loadContacts();
+  connectWS();
+}
+
+document.getElementById('btn-add-contact').onclick = async () => {
+  const username = document.getElementById('add-contact-username').value.trim();
+  if (!username) return;
+  const res = await fetch(apiBase + '/api/contacts', { method:'POST', headers: Object.assign({'Content-Type':'application/json'}, authHeaders()), body: JSON.stringify({username}) });
+  const j = await res.json();
+  if (res.ok) { document.getElementById('add-contact-username').value=''; loadContacts(); } else alert(JSON.stringify(j));
+};
+
+async function loadContacts(){
+  contactsEl.innerHTML = 'Загрузка...';
+  const res = await fetch(apiBase + '/api/contacts', { headers: authHeaders() });
+  if (!res.ok){ contactsEl.innerHTML='Ошибка'; return; }
+  const list = await res.json();
+  contactsEl.innerHTML = '';
+  if (list.length === 0) contactsEl.innerHTML = '<i>Нет контактов</i>';
+  list.forEach(c => {
+    const div = document.createElement('div');
+    div.className='contact'; div.innerText = c.username + ' (ID ' + c.id + ')';
+    div.onclick = () => openChat(c);
+    contactsEl.appendChild(div);
+  });
+}
+
+async function openChat(contact){
+  currentContact = contact;
+  document.getElementById('chat-with').innerText = 'Чат с ' + contact.username;
+  chatArea.classList.remove('hidden');
+  messagesEl.innerHTML='Загрузка...';
+  const res = await fetch(apiBase + '/api/messages/' + contact.id, { headers: authHeaders() });
+  if (!res.ok){ messagesEl.innerHTML='Ошибка'; return; }
+  const msgs = await res.json();
+  messagesEl.innerHTML='';
+  msgs.forEach(renderMessage);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+  document.getElementById('btn-call').disabled = false;
+}
+
+function renderMessage(m){
+  const div = document.createElement('div');
+  const isMe = m.sender_id === me.id;
+  div.className = isMe ? 'me' : '';
+  const senderName = isMe ? 'Вы' : (currentContact ? currentContact.username : ('ID ' + m.sender_id));
+  div.innerHTML = `<b>${senderName}:</b> ${m.text ? escapeHtml(m.text) : ''}`;
+  if (m.file) {
+    const img = document.createElement('img'); img.src = m.file; img.className='photo'; div.appendChild(img);
+  }
+  messagesEl.appendChild(div);
+}
+
+function escapeHtml(s){ return s ? s.replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])) : ''; }
+
+document.getElementById('btn-send').onclick = async () => {
+  if (!currentContact) return alert('Выберите контакт');
+  const text = document.getElementById('msg-text').value.trim();
+  const fileInput = document.getElementById('file-input');
+  let fileUrl = null;
+  if (fileInput.files && fileInput.files.length > 0){
+    const form = new FormData(); form.append('file', fileInput.files[0]);
+    const up = await fetch(apiBase + '/api/upload', { method:'POST', headers: { 'Authorization': 'Bearer ' + token }, body: form });
+    const j = await up.json();
+    if (!up.ok) { alert('upload error'); return; }
+    fileUrl = j.file;
+  }
+  const payload = { type:'message', receiver_id: currentContact.id, text: text || null, file: fileUrl };
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload));
+  else {
+    const res = await fetch(apiBase + '/api/messages', { method:'POST', headers: Object.assign({'Content-Type':'application/json'}, authHeaders()), body: JSON.stringify({ receiver_id: currentContact.id, text, file: fileUrl }) });
+    if (!res.ok) return alert('send error');
+  }
+  document.getElementById('msg-text').value=''; document.getElementById('file-input').value='';
+};
+
+function authHeaders(){ return { 'Authorization': 'Bearer ' + token }; }
+
+function connectWS(){
+  if (!token) return;
+  const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  ws = new WebSocket(wsProto + '//' + location.host);
+  ws.onopen = () => { ws.send(JSON.stringify({ type:'auth', token })); };
+  ws.onmessage = async (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.type === 'auth_ok') { console.log('ws auth ok'); }
+    else if (m.type === 'message') {
+      const msg = m.data;
+      if (currentContact && (msg.sender_id === currentContact.id || msg.receiver_id === currentContact.id)) {
+        renderMessage(msg); messagesEl.scrollTop = messagesEl.scrollHeight;
+      } else {
+        console.log('new message', msg);
+      }
+    } else if (m.type === 'call-offer') {
+      // incoming call offer from m.from
+      handleIncomingCall(m.from, m.offer);
+    } else if (m.type === 'call-answer') {
+      handleCallAnswer(m.answer);
+    } else if (m.type === 'call-candidate') {
+      if (pc && m.candidate) {
+        try { await pc.addIceCandidate(m.candidate); } catch(e){ console.warn(e); }
+      }
+    } else if (m.type === 'call-hangup') {
+      endCall(false);
+    }
+  };
+  ws.onclose = () => { setTimeout(connectWS, 2000); };
+}
+
+// ---- WebRTC call logic ----
+document.getElementById('btn-call').onclick = () => startCall();
+document.getElementById('btn-hangup').onclick = () => { sendHangup(); endCall(true); };
+document.getElementById('btn-accept').onclick = () => acceptCall();
+document.getElementById('btn-decline').onclick = () => { declineCall(); };
+
+let incomingFrom = null;
+let pendingOffer = null;
+
+async function startCall(){
+  if (!currentContact) return alert('Выберите контакт');
+  await ensureLocalStream();
+  createPeerConnection();
+  // add local tracks
+  localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  ws.send(JSON.stringify({ type:'call-offer', to: currentContact.id, offer: offer }));
+  // show UI
+  document.getElementById('btn-hangup').classList.remove('hidden');
+  document.getElementById('btn-call').disabled = true;
+}
+
+async function handleIncomingCall(fromId, offer){
+  incomingFrom = fromId;
+  pendingOffer = offer;
+  // show caller name if in contacts
+  const caller = Array.from(contactsEl.querySelectorAll('.contact')).find(d => d.innerText.includes('ID ' + fromId)) || null;
+  document.getElementById('caller-name').innerText = 'Входящий звонок от ID ' + fromId + (caller ? ' ('+caller.innerText.split(' (')[0]+')' : '');
+  document.getElementById('incoming-call').classList.remove('hidden');
+}
+
+async function acceptCall(){
+  document.getElementById('incoming-call').classList.add('hidden');
+  await ensureLocalStream();
+  createPeerConnection();
+  localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+  await pc.setRemoteDescription(pendingOffer);
+  const answer = await pc.createAnswer();
+  await pc.setLocalDescription(answer);
+  ws.send(JSON.stringify({ type:'call-answer', to: incomingFrom, answer: answer }));
+  document.getElementById('btn-hangup').classList.remove('hidden');
+  document.getElementById('btn-call').disabled = true;
+  incomingFrom = null; pendingOffer = null;
+}
+
+async function declineCall(){
+  if (incomingFrom) {
+    ws.send(JSON.stringify({ type:'call-hangup', to: incomingFrom }));
+  }
+  document.getElementById('incoming-call').classList.add('hidden');
+  incomingFrom = null; pendingOffer = null;
+}
+
+async function handleCallAnswer(answer){
+  if (!pc) return;
+  await pc.setRemoteDescription(answer);
+}
+
+async function sendHangup(){
+  if (currentContact) {
+    ws.send(JSON.stringify({ type:'call-hangup', to: currentContact.id }));
+  }
+}
+
+function endCall(localOnly){
+  if (pc) { pc.close(); pc = null; }
+  document.getElementById('btn-hangup').classList.add('hidden');
+  document.getElementById('btn-call').disabled = false;
+  // stop local stream tracks
+  if (localStream) { localStream.getTracks().forEach(t => t.stop()); localStream = null; }
+  if (!localOnly) {
+    // notify remote if needed
+  }
+}
+
+// Ensure we have local audio stream
+async function ensureLocalStream(){
+  if (localStream) return;
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+  } catch (e) {
+    alert('Не удалось получить доступ к микрофону: ' + e.message);
+    throw e;
+  }
+}
+
+// Create RTCPeerConnection and wire ICE / remote audio
+function createPeerConnection(){
+  if (pc) return;
+  const config = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+  pc = new RTCPeerConnection(config);
+  pc.onicecandidate = (e) => {
+    if (e.candidate) {
+      // send candidate to remote
+      const to = currentContact ? currentContact.id : incomingFrom;
+      if (to && ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type:'call-candidate', to: to, candidate: e.candidate }));
+      }
+    }
+  };
+  pc.ontrack = (e) => {
+    const audio = document.getElementById('remote-audio');
+    // attach remote audio
+    audio.srcObject = e.streams[0];
+    audio.style.display = 'block';
+    audio.play().catch(()=>{});
+  };
+}
+
+// Try auto-login if token exists
+(async function init(){
+  if (!token) return;
+  try {
+    const res = await fetch(apiBase + '/api/contacts', { headers: authHeaders() });
+    if (res.ok) {
+      const payload = parseJwt(token);
+      me = { id: payload.id, username: payload.username };
+      showApp();
+    } else {
+      localStorage.removeItem('token'); token = null;
+    }
+  } catch (e) { console.error(e); }
+})();
+
+function parseJwt (token) {
+  try {
+    const base64Url = token.split('.')[1];
+    const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+    const jsonPayload = decodeURIComponent(atob(base64).split('').map(function(c) {
+      return '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2);
+    }).join(''));
+    return JSON.parse(jsonPayload);
+  } catch (e) { return {}; }
+}
+
+function authHeaders(){ return { 'Authorization': 'Bearer ' + token }; }
+</script>
+</body>
+</html>
